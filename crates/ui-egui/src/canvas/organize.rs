@@ -133,6 +133,9 @@ fn page_menu(ui: &mut egui::Ui, view: &mut DocView, editable: bool) {
     if MenuItem::new(tl!("Replace pages…")).enabled(editable).show(ui).ran {
         view.pending_action = Some(ViewAction::ReplacePages);
     }
+    if MenuItem::new(tl!("Crop pages / Set page boxes…")).enabled(editable).show(ui).ran {
+        view.pending_action = Some(ViewAction::SetPageBoxes);
+    }
     Divider::horizontal().show(ui);
     if MenuItem::new(tl!("Cut")).enabled(editable).show(ui).ran {
         view.pending_action = Some(ViewAction::CopyPages { cut: true });

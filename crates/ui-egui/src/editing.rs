@@ -673,6 +673,7 @@ impl PdfCraftApp {
             Some(crate::canvas::ViewAction::InsertFromFile) => self.insert_from_file_dialog(),
             Some(crate::canvas::ViewAction::InsertFromFileAt(at)) => self.insert_from_file_at(Some(at)),
             Some(crate::canvas::ViewAction::ReplacePages) => self.replace_pages_dialog(),
+            Some(crate::canvas::ViewAction::SetPageBoxes) => self.open_page_boxes(ctx, false),
             Some(crate::canvas::ViewAction::Save) => {
                 self.save_active(ctx, SaveTarget::InPlace);
             }

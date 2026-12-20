@@ -524,6 +524,8 @@ pub enum ViewAction {
     InsertFromFileAt(usize),
     /// Replace the selected pages with pages from another file.
     ReplacePages,
+    /// Open Set Page Boxes / Crop pages dialog for the selected/current page.
+    SetPageBoxes,
     /// Save the document as the grid shows it.
     Save,
     Extract,

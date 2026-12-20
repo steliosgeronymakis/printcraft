@@ -114,6 +114,12 @@ pub(super) fn body(app: &mut PdfCraftApp, ui: &mut egui::Ui) -> PanelResult {
             if MenuItem::new(tl!("Replace pages…")).enabled(editable).show(ui).ran {
                 view.pending_action = Some(crate::canvas::ViewAction::ReplacePages);
             }
+            if MenuItem::new(tl!("Crop pages / Set page boxes…")).enabled(editable).show(ui).ran {
+                if view.selected.items.is_empty() {
+                    view.select_pages(&[page]);
+                }
+                view.pending_action = Some(crate::canvas::ViewAction::SetPageBoxes);
+            }
             if MenuItem::new(tl!("Cut")).enabled(editable).show(ui).ran {
                 view.pending_action = Some(crate::canvas::ViewAction::CopyPages { cut: true });
             }

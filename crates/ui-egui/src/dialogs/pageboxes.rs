@@ -344,26 +344,44 @@ fn detect_white_margins(rgba: &[u8], width: u32, height: u32, white_threshold: u
     [left, bottom, right, top]
 }
 
-/// Computes visual margins (physical pt) relative to MediaBox after removing white margins from
-/// the current page's rendered CropBox image.
-fn remove_white_margins_for_page(
+/// Renders the current page's visible CropBox once for both the preview background and
+/// white-margin detection.
+fn render_preview_image(
     bytes: &std::sync::Arc<Vec<u8>>,
     config: &pdfcraft_render::RenderConfig,
     page: usize,
     boxes: &[[f64; 4]; 5],
-    page_unit: f64,
     rotation: u16,
-) -> Option<[f64; 4]> {
+) -> Option<std::sync::Arc<egui::ColorImage>> {
     let media = boxes[0];
     let (vis_w, vis_h) = visual_media_size(media, rotation);
     let max_dim = vis_w.max(vis_h).max(1.0);
-    let scale = (480.0 / max_dim) as f32;
+    let scale = (640.0 / max_dim) as f32;
     let mut renderer = pdfcraft_render::PageRenderer::new(bytes.clone(), config.clone());
     let rendered = renderer.render(pdfcraft_render::RenderRequest { page, scale, preview: true, ..Default::default() });
     if rendered.error.is_some() || rendered.width == 0 || rendered.height == 0 {
         return None;
     }
-    let frac = detect_white_margins(&rendered.rgba, rendered.width, rendered.height, 248, 0.004);
+    let img = crate::canvas::texture_image([rendered.width as usize, rendered.height as usize], rendered.rgba);
+    Some(std::sync::Arc::new(img))
+}
+
+/// Computes unrotated PDF margins (physical pt) relative to MediaBox after removing white margins
+/// from an already-rendered CropBox image (or rendering it if unavailable).
+fn remove_white_margins_from_image(
+    image: &egui::ColorImage,
+    boxes: &[[f64; 4]; 5],
+    page_unit: f64,
+    rotation: u16,
+) -> [f64; 4] {
+    let (w, h) = (image.size[0] as u32, image.size[1] as u32);
+    let mut rgba = Vec::with_capacity(image.pixels.len() * 4);
+    for c in &image.pixels {
+        rgba.extend_from_slice(&c.to_array());
+    }
+    let frac = detect_white_margins(&rgba, w, h, 248, 0.004);
+    let media = boxes[0];
+    let (vis_w, vis_h) = visual_media_size(media, rotation);
     let crop_vis = visual_margins(page_margins(boxes, PageBox::Crop, page_unit), rotation);
     let vis_w_pt = vis_w * page_unit;
     let vis_h_pt = vis_h * page_unit;
@@ -376,7 +394,7 @@ fn remove_white_margins_for_page(
         crop_vis[3] + frac[3] * crop_h_pt,
     ];
     let clamped_vis = clamp_margins(detected_vis, vis_w_pt, vis_h_pt, 18.0);
-    Some(unrotated_margins(clamped_vis, rotation).map(|v| (v * 100.0).round() / 100.0))
+    unrotated_margins(clamped_vis, rotation).map(|v| (v * 100.0).round() / 100.0)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -517,7 +535,8 @@ fn drag_margins(
     clamp_margins([left, bottom, right, top], vis_w_pt, vis_h_pt, 18.0).map(|v| (v * 100.0).round() / 100.0)
 }
 
-/// Draws the media box, optionally all other page boxes, and the selected box with drag handles.
+/// Draws the media box, rendered page image, optionally all other page boxes, and the selected box with drag handles.
+#[allow(clippy::too_many_arguments)]
 fn paint_preview(
     cx: &craft::ui::primitives::ContentPainterCx<'_>,
     rect: Rect,
@@ -527,11 +546,20 @@ fn paint_preview(
     page_unit: f64,
     rotation: u16,
     show_all: bool,
+    page_tex: Option<egui::TextureId>,
 ) {
     let media = all_boxes[0];
     let (page, s) = preview_page_rect(rect, media, rotation);
     // The page is paper: white, whatever the theme.
     cx.painter.rect_filled(page, CornerRadius::ZERO, Color32::WHITE);
+    if let Some(tex) = page_tex {
+        let crop_vis = visual_margins(page_margins(&all_boxes, PageBox::Crop, page_unit), rotation);
+        let crop_rect = box_rect_in_page(page, s, page_unit, crop_vis);
+        if crop_rect.is_positive() {
+            let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+            cx.painter.image(tex, crop_rect, uv, Color32::WHITE);
+        }
+    }
     cx.painter.rect_stroke(
         page,
         CornerRadius::ZERO,
@@ -656,9 +684,7 @@ struct PreviewCtx {
     all_boxes: [[f64; 4]; 5],
     page_unit: f64,
     rotation: u16,
-    page: usize,
-    bytes: std::sync::Arc<Vec<u8>>,
-    render_config: pdfcraft_render::RenderConfig,
+    image: Option<std::sync::Arc<egui::ColorImage>>,
 }
 
 fn drag_state_id(layer: egui::LayerId) -> egui::Id {
@@ -667,6 +693,10 @@ fn drag_state_id(layer: egui::LayerId) -> egui::Id {
 
 fn white_backup_id(layer: egui::LayerId) -> egui::Id {
     layer.id.with("page.boxes.white_backup")
+}
+
+fn preview_tex_id(layer: egui::LayerId) -> egui::Id {
+    layer.id.with("page.boxes.tex")
 }
 
 fn active_box_of(f: &DialogFields) -> PageBox {
@@ -707,7 +737,7 @@ fn params(count: usize, current: usize, preview: Option<PreviewCtx>) -> Vec<Para
                 }
                 Checkbox::new(Bind::bound(&mut show_all)).label(tl!("All boxes")).show(ui);
                 Checkbox::new(Bind::bound(&mut constrain)).label(tl!("Constrain")).show(ui);
-                if white_ctx.is_some() {
+                if white_ctx.as_ref().is_some_and(|p| p.image.is_some()) {
                     Checkbox::new(Bind::bound(&mut remove_white)).label(tl!("Trim white")).show(ui);
                 }
                 ui.separator();
@@ -726,20 +756,14 @@ fn params(count: usize, current: usize, preview: Option<PreviewCtx>) -> Vec<Para
                 fields.set("remove_white", FieldValue::Bool(remove_white));
                 let bid = white_backup_id(ui.layer_id());
                 if remove_white {
-                    if let Some(pctx) = &white_ctx {
+                    if let Some(pctx) = &white_ctx
+                        && let Some(img) = &pctx.image
+                    {
                         let current_m = margins_of(fields);
                         ui.ctx().data_mut(|d| d.insert_temp(bid, current_m));
-                        if let Some(detected) = remove_white_margins_for_page(
-                            &pctx.bytes,
-                            &pctx.render_config,
-                            pctx.page,
-                            &pctx.all_boxes,
-                            pctx.page_unit,
-                            pctx.rotation,
-                        ) {
-                            for (key, v) in MARGIN_KEYS.iter().zip(detected) {
-                                fields.set(*key, v);
-                            }
+                        let detected = remove_white_margins_from_image(img, &pctx.all_boxes, pctx.page_unit, pctx.rotation);
+                        for (key, v) in MARGIN_KEYS.iter().zip(detected) {
+                            fields.set(*key, v);
                         }
                     }
                 } else if let Some(backup) = ui.ctx().data_mut(|d| {
@@ -769,6 +793,7 @@ fn params(count: usize, current: usize, preview: Option<PreviewCtx>) -> Vec<Para
                 let all_boxes = pctx.all_boxes;
                 let page_unit = pctx.page_unit;
                 let rotation = pctx.rotation;
+                let image = pctx.image.clone();
                 // The row gives a picture no width to fill; a stack across the row does.
                 let label = label.clone();
                 Stack::new()
@@ -779,8 +804,26 @@ fn params(count: usize, current: usize, preview: Option<PreviewCtx>) -> Vec<Para
                         let end = ui.ctx().data(|d| d.get_temp::<f32>(body_end_id(ui.layer_id())));
                         let left = end.map_or(f32::INFINITY, |end| end - preview_top(ui));
                         let aspect = preview_slot(ui.available_width(), left);
+                        let page_tex = image.as_ref().map(|img| {
+                            let tid = preview_tex_id(ui.layer_id());
+                            let ptr = std::sync::Arc::as_ptr(img) as usize;
+                            let cached = ui.ctx().data(|d| d.get_temp::<(usize, egui::TextureHandle)>(tid));
+                            if let Some((cached_ptr, handle)) = cached
+                                && cached_ptr == ptr
+                            {
+                                return handle.id();
+                            }
+                            let handle = ui.ctx().load_texture(
+                                "page.boxes.preview_tex",
+                                (**img).clone(),
+                                egui::TextureOptions::LINEAR,
+                            );
+                            let id = handle.id();
+                            ui.ctx().data_mut(|d| d.insert_temp(tid, (ptr, handle)));
+                            id
+                        });
                         let pic = Picture::painter(label.clone(), aspect, move |cx, rect| {
-                            paint_preview(cx, rect, all_boxes, active, margins, page_unit, rotation, show_all);
+                            paint_preview(cx, rect, all_boxes, active, margins, page_unit, rotation, show_all, page_tex);
                         })
                         .extent(PictureSize::Fill)
                         .show(ui);
@@ -907,7 +950,10 @@ impl PdfCraftApp {
         fields.set("remove_white", FieldValue::Bool(false));
         fields.set("range", PageRangeOptions::field_value(&d.range));
         fields.set("subset", subset_id(d.range.subset));
-        let preview = page.map(|all_boxes| PreviewCtx { all_boxes, page_unit, rotation, page: current, bytes, render_config });
+        let preview = page.map(|all_boxes| {
+            let image = render_preview_image(&bytes, &render_config, current, &all_boxes, rotation);
+            PreviewCtx { all_boxes, page_unit, rotation, image }
+        });
         let dialog = HostedParamDialog::new(ctx, KEY, fields, move |fields| {
             // Resizable, so the preview, which fills the room under the fields, grows with it.
             ParamDialog::new(KEY, tl!("Set Page Boxes"), params(count, current, preview.clone())).values(Bind::bound(fields)).shaped(|dialog| {

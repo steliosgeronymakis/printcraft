@@ -1,20 +1,23 @@
 //! Set Page Boxes (Acrobat: Organize pages ▸ Set page boxes / Crop pages ▸ double-click), M4.4.
 //!
-//! Choose a box (crop, trim, bleed, art, media), margins from the media box in points, inches,
-//! millimetres or centimetres, and the pages. A preview shows the current page's media box and the new box.
+//! Choose a box (crop, trim, bleed, art, media), margins from the media box in points, picas,
+//! inches, millimetres or centimetres, and the pages (with optional even/odd filtering). A preview
+//! shows the current page's media box, optionally all other page boxes, and interactive drag
+//! handles for adjusting the selected box directly.
 
 use craft::pages::ui::{PageRangeChoices, PageRangeOptions};
-use craft::pages::{PageRange, PageScope};
+use craft::pages::{PageRange, PageScope, Subset};
 use craft::ui::buttons::Button;
-use craft::ui::contract::{Bind, Show as _, ShowContainer as _};
+use craft::ui::choice::Checkbox;
+use craft::ui::contract::{Bind, Props as _, Show as _, ShowContainer as _};
 use craft::ui::dialog::dialog_id;
 use craft::ui::display::{Picture, PictureSize};
 use craft::ui::layout_components::Stack;
 use craft::ui::list::ThumbAspect;
-use craft::ui::patterns::form_dialogs::{DialogFields, HostedParamDialog, NumberUnit, Param, ParamDialog, ParamKind};
+use craft::ui::patterns::form_dialogs::{DialogFields, FieldValue, HostedParamDialog, NumberUnit, Param, ParamDialog, ParamKind};
 use craft::ui::primitives::StrokeWidth;
 use craft::ui::runtime::env::{Env, UnitKind};
-use egui::{CornerRadius, Rect, Stroke, pos2, vec2};
+use egui::{Color32, CornerRadius, CursorIcon, Pos2, Rect, Sense, Stroke, pos2, vec2};
 use pdfcraft_engine::{BoxSpec, DocId, Edit, PageBox};
 
 use crate::PdfCraftApp;
@@ -34,6 +37,97 @@ const BOXES: [(PageBox, &str, &str); 5] = [
     (PageBox::Art, "art", "ArtBox"),
     (PageBox::Media, "media", "MediaBox"),
 ];
+
+/// The units offered by Set Page Boxes, extending the app's [`Unit`] with picas (12 pt).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BoxUnit {
+    Millimetres,
+    Centimetres,
+    Inches,
+    Points,
+    Picas,
+}
+
+impl BoxUnit {
+    const ALL: [BoxUnit; 5] = [BoxUnit::Millimetres, BoxUnit::Centimetres, BoxUnit::Inches, BoxUnit::Points, BoxUnit::Picas];
+
+    fn from_unit(unit: Unit) -> Self {
+        match unit {
+            Unit::Millimetres => Self::Millimetres,
+            Unit::Centimetres => Self::Centimetres,
+            Unit::Inches => Self::Inches,
+            Unit::Points => Self::Points,
+        }
+    }
+
+    fn to_unit(self) -> Option<Unit> {
+        match self {
+            Self::Millimetres => Some(Unit::Millimetres),
+            Self::Centimetres => Some(Unit::Centimetres),
+            Self::Inches => Some(Unit::Inches),
+            Self::Points => Some(Unit::Points),
+            Self::Picas => None,
+        }
+    }
+
+    fn id(self) -> &'static str {
+        match self {
+            Self::Millimetres => "mm",
+            Self::Centimetres => "cm",
+            Self::Inches => "in",
+            Self::Points => "pt",
+            Self::Picas => "p",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        self.id()
+    }
+
+    fn kind(self) -> UnitKind {
+        match self {
+            Self::Millimetres => UnitKind::Millimetres,
+            Self::Centimetres => UnitKind::Centimetres,
+            Self::Inches => UnitKind::Inches,
+            Self::Points | Self::Picas => UnitKind::Points,
+        }
+    }
+
+    fn per_point(self) -> f64 {
+        match self {
+            Self::Points => 1.0,
+            Self::Picas => 1.0 / 12.0,
+            Self::Inches => 1.0 / 72.0,
+            Self::Millimetres => 25.4 / 72.0,
+            Self::Centimetres => 2.54 / 72.0,
+        }
+    }
+
+    fn from_id(id: Option<&str>) -> Option<Self> {
+        Self::ALL.into_iter().find(|u| Some(u.id()) == id)
+    }
+}
+
+/// Overlay colour for each box in the preview, matching `shown_boxes.rs` (Acrobat palette).
+fn box_color(which: PageBox) -> Color32 {
+    match which {
+        PageBox::Crop => Color32::BLACK,
+        PageBox::Bleed => Color32::from_rgb(0x00, 0x50, 0xF0),
+        PageBox::Trim => Color32::from_rgb(0x00, 0xA0, 0x00),
+        PageBox::Art => Color32::from_rgb(0xE0, 0x00, 0x00),
+        PageBox::Media => Color32::from_gray(120),
+    }
+}
+
+const SUBSET_CHOICES: [(&str, Subset); 3] = [("all", Subset::All), ("even", Subset::Even), ("odd", Subset::Odd)];
+
+fn subset_id(subset: Subset) -> &'static str {
+    SUBSET_CHOICES.iter().find(|(_, s)| *s == subset).map_or("all", |(id, _)| *id)
+}
+
+fn subset_from_id(id: Option<&str>) -> Subset {
+    SUBSET_CHOICES.iter().find(|(k, _)| Some(*k) == id).map_or(Subset::All, |(_, s)| *s)
+}
 
 /// The framework's unit of a length unit of the app.
 pub(crate) fn unit_kind(unit: Unit) -> UnitKind {
@@ -160,29 +254,333 @@ fn margins_of(f: &DialogFields) -> [f64; 4] {
     MARGIN_KEYS.map(|k| f.number(k).unwrap_or(0.0).max(0.0))
 }
 
-/// Draws the media box and the new box inside it, to scale. The media box is in user space and the
-/// margins in physical points, so they are drawn divided by the page's `/UserUnit`, `page_unit`.
-fn paint_preview(cx: &craft::ui::primitives::ContentPainterCx<'_>, rect: Rect, media: [f64; 4], margins: [f64; 4], page_unit: f64) {
-    let (w, h) = ((media[2] - media[0]).max(1.0), (media[3] - media[1]).max(1.0));
+/// Normalizes a page rotation angle to 0, 90, 180, or 270 degrees clockwise.
+fn norm_rotation(rotation: u16) -> u16 {
+    let r = rotation % 360;
+    match r {
+        90 | 180 | 270 => r,
+        _ => 0,
+    }
+}
+
+/// Converts unrotated PDF user-space margins `[left, bottom, right, top]` into visual margins
+/// `[left, bottom, right, top]` matching how the page appears with clockwise `rotation`.
+fn visual_margins(raw: [f64; 4], rotation: u16) -> [f64; 4] {
+    let [l, b, r, t] = raw;
+    match norm_rotation(rotation) {
+        90 => [b, r, t, l],
+        180 => [r, t, l, b],
+        270 => [t, l, b, r],
+        _ => [l, b, r, t],
+    }
+}
+
+/// Inverse of [`visual_margins`]: converts visual margins `[left, bottom, right, top]` back into
+/// unrotated PDF user-space margins `[left, bottom, right, top]`.
+fn unrotated_margins(visual: [f64; 4], rotation: u16) -> [f64; 4] {
+    let [l, b, r, t] = visual;
+    match norm_rotation(rotation) {
+        90 => [t, l, b, r],
+        180 => [r, t, l, b],
+        270 => [b, r, t, l],
+        _ => [l, b, r, t],
+    }
+}
+
+/// Visual `(width, height)` of a page's `media` box after applying clockwise `rotation`.
+fn visual_media_size(media: [f64; 4], rotation: u16) -> (f64, f64) {
+    let w = (media[2] - media[0]).max(1.0);
+    let h = (media[3] - media[1]).max(1.0);
+    match norm_rotation(rotation) {
+        90 | 270 => (h, w),
+        _ => (w, h),
+    }
+}
+
+/// Clamps visual margins `[left, bottom, right, top]` (in points) so the remaining box stays at
+/// least `min_size_pt` wide and tall inside `(visual_w_pt, visual_h_pt)`.
+fn clamp_margins(m: [f64; 4], visual_w_pt: f64, visual_h_pt: f64, min_size_pt: f64) -> [f64; 4] {
+    let left = m[0].clamp(0.0, (visual_w_pt - min_size_pt).max(0.0));
+    let right = m[2].clamp(0.0, (visual_w_pt - left - min_size_pt).max(0.0));
+    let top = m[3].clamp(0.0, (visual_h_pt - min_size_pt).max(0.0));
+    let bottom = m[1].clamp(0.0, (visual_h_pt - top - min_size_pt).max(0.0));
+    [left, bottom, right, top]
+}
+
+/// Scans premultiplied RGBA8 pixels and returns normalized inset margins `[left, bottom, right, top]`
+/// in `0..=1` around non-white content (alpha >= 10 and any RGB channel < `white_threshold`).
+fn detect_white_margins(rgba: &[u8], width: u32, height: u32, white_threshold: u8, padding_fraction: f64) -> [f64; 4] {
+    let (w, h) = (width as usize, height as usize);
+    if w == 0 || h == 0 || rgba.len() < w * h * 4 {
+        return [0.0; 4];
+    }
+    let (mut min_x, mut min_y) = (w, h);
+    let (mut max_x, mut max_y) = (0usize, 0usize);
+    let mut found = false;
+    for y in 0..h {
+        let row = y * w * 4;
+        for x in 0..w {
+            let i = row + x * 4;
+            let a = rgba[i + 3];
+            if a < 10 {
+                continue;
+            }
+            if rgba[i] < white_threshold || rgba[i + 1] < white_threshold || rgba[i + 2] < white_threshold {
+                found = true;
+                min_x = min_x.min(x);
+                max_x = max_x.max(x);
+                min_y = min_y.min(y);
+                max_y = max_y.max(y);
+            }
+        }
+    }
+    if !found {
+        return [0.0; 4];
+    }
+    let left = (min_x as f64 / w as f64 - padding_fraction).max(0.0);
+    let right = ((w - 1 - max_x) as f64 / w as f64 - padding_fraction).max(0.0);
+    let top = (min_y as f64 / h as f64 - padding_fraction).max(0.0);
+    let bottom = ((h - 1 - max_y) as f64 / h as f64 - padding_fraction).max(0.0);
+    [left, bottom, right, top]
+}
+
+/// Computes visual margins (physical pt) relative to MediaBox after removing white margins from
+/// the current page's rendered CropBox image.
+fn remove_white_margins_for_page(
+    bytes: &std::sync::Arc<Vec<u8>>,
+    config: &pdfcraft_render::RenderConfig,
+    page: usize,
+    boxes: &[[f64; 4]; 5],
+    page_unit: f64,
+    rotation: u16,
+) -> Option<[f64; 4]> {
+    let media = boxes[0];
+    let (vis_w, vis_h) = visual_media_size(media, rotation);
+    let max_dim = vis_w.max(vis_h).max(1.0);
+    let scale = (480.0 / max_dim) as f32;
+    let mut renderer = pdfcraft_render::PageRenderer::new(bytes.clone(), config.clone());
+    let rendered = renderer.render(pdfcraft_render::RenderRequest { page, scale, preview: true, ..Default::default() });
+    if rendered.error.is_some() || rendered.width == 0 || rendered.height == 0 {
+        return None;
+    }
+    let frac = detect_white_margins(&rendered.rgba, rendered.width, rendered.height, 248, 0.004);
+    let crop_vis = visual_margins(page_margins(boxes, PageBox::Crop, page_unit), rotation);
+    let vis_w_pt = vis_w * page_unit;
+    let vis_h_pt = vis_h * page_unit;
+    let crop_w_pt = (vis_w_pt - crop_vis[0] - crop_vis[2]).max(1.0);
+    let crop_h_pt = (vis_h_pt - crop_vis[1] - crop_vis[3]).max(1.0);
+    let detected_vis = [
+        crop_vis[0] + frac[0] * crop_w_pt,
+        crop_vis[1] + frac[1] * crop_h_pt,
+        crop_vis[2] + frac[2] * crop_w_pt,
+        crop_vis[3] + frac[3] * crop_h_pt,
+    ];
+    let clamped_vis = clamp_margins(detected_vis, vis_w_pt, vis_h_pt, 18.0);
+    Some(unrotated_margins(clamped_vis, rotation).map(|v| (v * 100.0).round() / 100.0))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DragEdge {
+    Top,
+    Bottom,
+    Left,
+    Right,
+    Nw,
+    Ne,
+    Sw,
+    Se,
+}
+
+impl DragEdge {
+    fn cursor(self) -> CursorIcon {
+        match self {
+            Self::Top | Self::Bottom => CursorIcon::ResizeVertical,
+            Self::Left | Self::Right => CursorIcon::ResizeHorizontal,
+            Self::Nw | Self::Se => CursorIcon::ResizeNorthWest,
+            Self::Ne | Self::Sw => CursorIcon::ResizeNorthEast,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct DragState {
+    edge: DragEdge,
+    start_pos: Pos2,
+    start_visual: [f64; 4],
+}
+
+fn preview_page_rect(rect: Rect, media: [f64; 4], rotation: u16) -> (Rect, f32) {
+    let (w, h) = visual_media_size(media, rotation);
     let s = (rect.width() / w as f32).min(rect.height() / h as f32);
     let page = Rect::from_center_size(rect.center(), vec2(w as f32 * s, h as f32 * s));
+    (page, s)
+}
+
+fn box_rect_in_page(page: Rect, s: f32, page_unit: f64, visual: [f64; 4]) -> Rect {
+    let [l, bo, ri, to] = visual.map(|v| (v / page_unit) as f32 * s);
+    Rect::from_min_max(pos2(page.left() + l, page.top() + to), pos2(page.right() - ri, page.bottom() - bo))
+}
+
+fn hit_test_edge(pos: Pos2, inner: Rect) -> Option<DragEdge> {
+    const TOL: f32 = 8.0;
+    let near_l = (pos.x - inner.left()).abs() <= TOL;
+    let near_r = (pos.x - inner.right()).abs() <= TOL;
+    let near_t = (pos.y - inner.top()).abs() <= TOL;
+    let near_b = (pos.y - inner.bottom()).abs() <= TOL;
+    let in_x = pos.x >= inner.left() - TOL && pos.x <= inner.right() + TOL;
+    let in_y = pos.y >= inner.top() - TOL && pos.y <= inner.bottom() + TOL;
+    if near_l && near_t {
+        Some(DragEdge::Nw)
+    } else if near_r && near_t {
+        Some(DragEdge::Ne)
+    } else if near_l && near_b {
+        Some(DragEdge::Sw)
+    } else if near_r && near_b {
+        Some(DragEdge::Se)
+    } else if near_t && in_x {
+        Some(DragEdge::Top)
+    } else if near_b && in_x {
+        Some(DragEdge::Bottom)
+    } else if near_l && in_y {
+        Some(DragEdge::Left)
+    } else if near_r && in_y {
+        Some(DragEdge::Right)
+    } else {
+        None
+    }
+}
+
+/// Applies a pointer drag delta (in screen px) to starting visual margins `[left, bottom, right, top]`
+/// (physical pt), preserving aspect ratio when `constrain` is true.
+fn drag_margins(
+    start: [f64; 4],
+    edge: DragEdge,
+    dx_pt: f64,
+    dy_pt: f64,
+    vis_w_pt: f64,
+    vis_h_pt: f64,
+    constrain: bool,
+) -> [f64; 4] {
+    let [mut left, mut bottom, mut right, mut top] = start;
+    match edge {
+        DragEdge::Left => left += dx_pt,
+        DragEdge::Right => right -= dx_pt,
+        DragEdge::Top => top += dy_pt,
+        DragEdge::Bottom => bottom -= dy_pt,
+        DragEdge::Nw => {
+            left += dx_pt;
+            top += dy_pt;
+        }
+        DragEdge::Ne => {
+            right -= dx_pt;
+            top += dy_pt;
+        }
+        DragEdge::Sw => {
+            left += dx_pt;
+            bottom -= dy_pt;
+        }
+        DragEdge::Se => {
+            right -= dx_pt;
+            bottom -= dy_pt;
+        }
+    }
+    if constrain {
+        let start_w = (vis_w_pt - start[0] - start[2]).max(1.0);
+        let start_h = (vis_h_pt - start[1] - start[3]).max(1.0);
+        let ratio = start_w / start_h;
+        match edge {
+            DragEdge::Left | DragEdge::Right => {
+                let new_w = (vis_w_pt - left - right).clamp(18.0, vis_w_pt);
+                let new_h = (new_w / ratio).clamp(18.0, vis_h_pt);
+                let dh = (vis_h_pt - start[1] - start[3]) - new_h;
+                top = start[3] + dh * 0.5;
+                bottom = start[1] + dh * 0.5;
+            }
+            DragEdge::Top | DragEdge::Bottom => {
+                let new_h = (vis_h_pt - top - bottom).clamp(18.0, vis_h_pt);
+                let new_w = (new_h * ratio).clamp(18.0, vis_w_pt);
+                let dw = (vis_w_pt - start[0] - start[2]) - new_w;
+                left = start[0] + dw * 0.5;
+                right = start[2] + dw * 0.5;
+            }
+            DragEdge::Nw | DragEdge::Ne | DragEdge::Sw | DragEdge::Se => {
+                let new_w = (vis_w_pt - left - right).clamp(18.0, vis_w_pt);
+                let new_h = (new_w / ratio).clamp(18.0, vis_h_pt);
+                if matches!(edge, DragEdge::Nw | DragEdge::Ne) {
+                    top = vis_h_pt - bottom - new_h;
+                } else {
+                    bottom = vis_h_pt - top - new_h;
+                }
+            }
+        }
+    }
+    clamp_margins([left, bottom, right, top], vis_w_pt, vis_h_pt, 18.0).map(|v| (v * 100.0).round() / 100.0)
+}
+
+/// Draws the media box, optionally all other page boxes, and the selected box with drag handles.
+fn paint_preview(
+    cx: &craft::ui::primitives::ContentPainterCx<'_>,
+    rect: Rect,
+    all_boxes: [[f64; 4]; 5],
+    active: PageBox,
+    margins: [f64; 4],
+    page_unit: f64,
+    rotation: u16,
+    show_all: bool,
+) {
+    let media = all_boxes[0];
+    let (page, s) = preview_page_rect(rect, media, rotation);
     // The page is paper: white, whatever the theme.
-    cx.painter.rect_filled(page, CornerRadius::ZERO, egui::Color32::WHITE);
+    cx.painter.rect_filled(page, CornerRadius::ZERO, Color32::WHITE);
     cx.painter.rect_stroke(
         page,
         CornerRadius::ZERO,
-        Stroke::new(cx.stroke_width(StrokeWidth::Thin), egui::Color32::from_gray(120)),
+        Stroke::new(cx.stroke_width(StrokeWidth::Thin), Color32::from_gray(120)),
         egui::StrokeKind::Outside,
     );
-    let [l, bo, ri, to] = margins.map(|v| (v / page_unit) as f32 * s);
-    let inner = Rect::from_min_max(pos2(page.left() + l, page.top() + to), pos2(page.right() - ri, page.bottom() - bo));
+    if show_all {
+        for (which, _, _) in BOXES {
+            if which == PageBox::Media || which == active {
+                continue;
+            }
+            let vis = visual_margins(page_margins(&all_boxes, which, page_unit), rotation);
+            let r = box_rect_in_page(page, s, page_unit, vis);
+            if r.is_positive() {
+                cx.painter.rect_stroke(
+                    r,
+                    CornerRadius::ZERO,
+                    Stroke::new(cx.stroke_width(StrokeWidth::Thin), box_color(which)),
+                    egui::StrokeKind::Middle,
+                );
+            }
+        }
+    }
+    let vis_active = visual_margins(margins, rotation);
+    let inner = box_rect_in_page(page, s, page_unit, vis_active);
     if inner.is_positive() {
+        let color = if show_all { box_color(active) } else { Color32::from_rgb(38, 115, 230) };
         cx.painter.rect_stroke(
             inner,
             CornerRadius::ZERO,
-            Stroke::new(cx.stroke_width(StrokeWidth::Medium), egui::Color32::from_rgb(38, 115, 230)),
+            Stroke::new(cx.stroke_width(StrokeWidth::Medium), color),
             egui::StrokeKind::Middle,
         );
+        // Corner & midpoint drag handles for the active box.
+        let pts = [
+            inner.left_top(),
+            inner.right_top(),
+            inner.left_bottom(),
+            inner.right_bottom(),
+            pos2(inner.center().x, inner.top()),
+            pos2(inner.center().x, inner.bottom()),
+            pos2(inner.left(), inner.center().y),
+            pos2(inner.right(), inner.center().y),
+        ];
+        for p in pts {
+            let h = Rect::from_center_size(p, vec2(6.0, 6.0));
+            cx.painter.rect_filled(h, CornerRadius::ZERO, Color32::WHITE);
+            cx.painter.rect_stroke(h, CornerRadius::ZERO, Stroke::new(1.0, color), egui::StrokeKind::Outside);
+        }
     }
 }
 
@@ -252,38 +650,125 @@ fn preview_slot(width: f32, left: f32) -> ThumbAspect {
     ThumbAspect::new(side(width), side(height))
 }
 
-/// The rows of the dialog for a document of `count` pages with `current` on screen; `media` is the current page's
-/// media box and `page_unit` its `/UserUnit`.
-fn params(count: usize, current: usize, media: Option<[f64; 4]>, page_unit: f64) -> Vec<Param> {
+/// Per-dialog context passed into [`params`] for the current page's preview and white-margin scan.
+#[derive(Clone)]
+struct PreviewCtx {
+    all_boxes: [[f64; 4]; 5],
+    page_unit: f64,
+    rotation: u16,
+    page: usize,
+    bytes: std::sync::Arc<Vec<u8>>,
+    render_config: pdfcraft_render::RenderConfig,
+}
+
+fn drag_state_id(layer: egui::LayerId) -> egui::Id {
+    layer.id.with("page.boxes.drag")
+}
+
+fn white_backup_id(layer: egui::LayerId) -> egui::Id {
+    layer.id.with("page.boxes.white_backup")
+}
+
+fn active_box_of(f: &DialogFields) -> PageBox {
+    BOXES.iter().find(|(_, id, _)| Some(*id) == f.text("box")).map_or(PageBox::Crop, |(b, ..)| *b)
+}
+
+/// The rows of the dialog for a document of `count` pages with `current` on screen; `preview` holds
+/// the current page's boxes, `/UserUnit`, rotation, and render inputs.
+fn params(count: usize, current: usize, preview: Option<PreviewCtx>) -> Vec<Param> {
     let boxes = BOXES.iter().map(|(_, id, name)| (id.to_string(), (*name).into())).collect();
-    let units: Vec<NumberUnit> = Unit::ALL.iter().map(|u| NumberUnit::new(unit_id(*u), unit_kind(*u), u.label(), 1.0 / u.per_point())).collect();
-    let unit_choices = Unit::ALL.iter().map(|u| (unit_id(*u).to_string(), u.label().into())).collect();
+    let units: Vec<NumberUnit> = BoxUnit::ALL.iter().map(|u| NumberUnit::new(u.id(), u.kind(), u.label(), 1.0 / u.per_point())).collect();
+    let unit_choices = BoxUnit::ALL.iter().map(|u| (u.id().to_string(), u.label().into())).collect();
     let mut rows = vec![
         Param::new("box", tl!("Box"), ParamKind::choice(boxes, Some("crop".to_string()))),
-        Param::new("unit", tl!("Units"), ParamKind::choice(unit_choices, Some(unit_id(Unit::Inches).to_string()))),
+        Param::new("unit", tl!("Units"), ParamKind::choice(unit_choices, Some(BoxUnit::Inches.id().to_string()))),
     ];
     for (label, key) in [(tl!("Top"), "top"), (tl!("Bottom"), "bottom"), (tl!("Left"), "left"), (tl!("Right"), "right")] {
         rows.push(Param::number_in_units(key, label, 0.0, 1.0, 3, "unit", units.clone()).bounds(Some(0.0), Some(10_000.0)));
     }
+    let white_ctx = preview.clone();
     rows.push(
-        Param::custom("zero", "", |ui, fields, _| {
-            let out = Button::new(tl!("Set to zero")).show(ui);
-            if out.clicked() {
-                for key in MARGIN_KEYS {
-                    fields.set(key, 0.0);
+        Param::custom("zero", "", move |ui, fields, _| {
+            let mut show_all = fields.bool("show_all").unwrap_or(true);
+            let mut constrain = fields.bool("constrain").unwrap_or(false);
+            let mut remove_white = fields.bool("remove_white").unwrap_or(false);
+            let mut subset = subset_from_id(fields.text("subset"));
+            let prev_white = remove_white;
+            let resp = ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                let out = Button::new(tl!("Set to zero")).show(ui);
+                if out.clicked() {
+                    for key in MARGIN_KEYS {
+                        fields.set(key, 0.0);
+                    }
+                    remove_white = false;
+                    fields.set("remove_white", FieldValue::Bool(false));
+                    ui.ctx().data_mut(|d| d.remove::<[f64; 4]>(white_backup_id(ui.layer_id())));
+                }
+                Checkbox::new(Bind::bound(&mut show_all)).label(tl!("All boxes")).show(ui);
+                Checkbox::new(Bind::bound(&mut constrain)).label(tl!("Constrain")).show(ui);
+                if white_ctx.is_some() {
+                    Checkbox::new(Bind::bound(&mut remove_white)).label(tl!("Trim white")).show(ui);
+                }
+                ui.separator();
+                for (id, text) in [("all", tl!("All")), ("even", tl!("Even")), ("odd", tl!("Odd"))] {
+                    let s = subset_from_id(Some(id));
+                    if ui.selectable_label(subset == s, text).clicked() {
+                        subset = s;
+                    }
+                }
+                out.response.clone()
+            });
+            fields.set("show_all", FieldValue::Bool(show_all));
+            fields.set("constrain", FieldValue::Bool(constrain));
+            fields.set("subset", subset_id(subset));
+            if remove_white != prev_white {
+                fields.set("remove_white", FieldValue::Bool(remove_white));
+                let bid = white_backup_id(ui.layer_id());
+                if remove_white {
+                    if let Some(pctx) = &white_ctx {
+                        let current_m = margins_of(fields);
+                        ui.ctx().data_mut(|d| d.insert_temp(bid, current_m));
+                        if let Some(detected) = remove_white_margins_for_page(
+                            &pctx.bytes,
+                            &pctx.render_config,
+                            pctx.page,
+                            &pctx.all_boxes,
+                            pctx.page_unit,
+                            pctx.rotation,
+                        ) {
+                            for (key, v) in MARGIN_KEYS.iter().zip(detected) {
+                                fields.set(*key, v);
+                            }
+                        }
+                    }
+                } else if let Some(backup) = ui.ctx().data_mut(|d| {
+                    let prev = d.get_temp::<[f64; 4]>(bid);
+                    d.remove::<[f64; 4]>(bid);
+                    prev
+                }) {
+                    for (key, v) in MARGIN_KEYS.iter().zip(backup) {
+                        fields.set(*key, v);
+                    }
                 }
             }
-            out.response.clone()
+            resp.inner
         })
         .full_width()
         .companions(MARGIN_KEYS),
     );
     rows.push(PageRangeOptions::param("range", tl!("Pages"), count, current, PageRangeChoices::CurrentFromTo));
-    if let Some(media) = media {
+    if let Some(pctx) = preview {
         let label = crate::i18n::fmt(tl!("Page {label}"), &[("label", &(current + 1).to_string())]);
         rows.push(
             Param::custom("preview", "", move |ui, fields, _| {
                 let margins = margins_of(fields);
+                let active = active_box_of(fields);
+                let show_all = fields.bool("show_all").unwrap_or(true);
+                let constrain = fields.bool("constrain").unwrap_or(false);
+                let all_boxes = pctx.all_boxes;
+                let page_unit = pctx.page_unit;
+                let rotation = pctx.rotation;
                 // The row gives a picture no width to fill; a stack across the row does.
                 let label = label.clone();
                 Stack::new()
@@ -294,9 +779,60 @@ fn params(count: usize, current: usize, media: Option<[f64; 4]>, page_unit: f64)
                         let end = ui.ctx().data(|d| d.get_temp::<f32>(body_end_id(ui.layer_id())));
                         let left = end.map_or(f32::INFINITY, |end| end - preview_top(ui));
                         let aspect = preview_slot(ui.available_width(), left);
-                        Picture::painter(label.clone(), aspect, move |cx, rect| paint_preview(cx, rect, media, margins, page_unit))
-                            .extent(PictureSize::Fill)
-                            .show(ui);
+                        let pic = Picture::painter(label.clone(), aspect, move |cx, rect| {
+                            paint_preview(cx, rect, all_boxes, active, margins, page_unit, rotation, show_all);
+                        })
+                        .extent(PictureSize::Fill)
+                        .show(ui);
+                        if active != PageBox::Media {
+                            let rect = pic.rect;
+                            let (page, s) = preview_page_rect(rect, all_boxes[0], rotation);
+                            let vis_cur = visual_margins(margins, rotation);
+                            let inner = box_rect_in_page(page, s, page_unit, vis_cur);
+                            let interact = ui.interact(rect, ui.scope_id().with("page.boxes.drag_area"), Sense::click_and_drag());
+                            let did = drag_state_id(ui.layer_id());
+                            let active_drag = ui.ctx().data(|d| d.get_temp::<DragState>(did));
+                            if let Some(pos) = interact.hover_pos() {
+                                if let Some(edge) = active_drag.map(|d| d.edge).or_else(|| hit_test_edge(pos, inner)) {
+                                    ui.ctx().set_cursor_icon(edge.cursor());
+                                }
+                            }
+                            if interact.drag_started()
+                                && let Some(pos) = interact.interact_pointer_pos()
+                                && let Some(edge) = hit_test_edge(pos, inner)
+                            {
+                                ui.ctx().data_mut(|d| {
+                                    d.insert_temp(did, DragState { edge, start_pos: pos, start_visual: vis_cur });
+                                });
+                            }
+                            if interact.dragged()
+                                && let Some(state) = ui.ctx().data(|d| d.get_temp::<DragState>(did))
+                                && let Some(pos) = interact.interact_pointer_pos()
+                                && s > 0.0
+                            {
+                                ui.ctx().set_cursor_icon(state.edge.cursor());
+                                let delta = pos - state.start_pos;
+                                let dx_pt = (delta.x / s) as f64 * page_unit;
+                                let dy_pt = (delta.y / s) as f64 * page_unit;
+                                let (vw, vh) = visual_media_size(all_boxes[0], rotation);
+                                let next_vis = drag_margins(
+                                    state.start_visual,
+                                    state.edge,
+                                    dx_pt,
+                                    dy_pt,
+                                    vw * page_unit,
+                                    vh * page_unit,
+                                    constrain,
+                                );
+                                let next_raw = unrotated_margins(next_vis, rotation);
+                                for (key, v) in MARGIN_KEYS.iter().zip(next_raw) {
+                                    fields.set(*key, v);
+                                }
+                            }
+                            if interact.drag_stopped() {
+                                ui.ctx().data_mut(|d| d.remove::<DragState>(did));
+                            }
+                        }
                     })
                     .output
             })
@@ -356,18 +892,25 @@ impl PdfCraftApp {
         let count = boxes.len().max(1);
         let page = boxes.get(current).copied();
         let page_unit = doc.page_user_unit(current);
+        let rotation = doc.info.pages.get(current).map_or(0, |p| p.rotation);
+        let bytes = doc.bytes.clone();
+        let render_config = self.session.render_config(id).unwrap_or_default();
         let d = &self.boxes_draft;
         let mut fields = DialogFields::new();
         fields.set("box", BOXES.iter().find(|(b, ..)| *b == d.which).map_or("crop", |(_, id, _)| *id));
-        fields.set("unit", unit_id(d.unit));
+        fields.set("unit", BoxUnit::from_unit(d.unit).id());
         for (key, v) in MARGIN_KEYS.iter().zip(d.margins) {
             fields.set(*key, v);
         }
+        fields.set("show_all", FieldValue::Bool(true));
+        fields.set("constrain", FieldValue::Bool(false));
+        fields.set("remove_white", FieldValue::Bool(false));
         fields.set("range", PageRangeOptions::field_value(&d.range));
-        let media = page.map(|b| b[0]);
+        fields.set("subset", subset_id(d.range.subset));
+        let preview = page.map(|all_boxes| PreviewCtx { all_boxes, page_unit, rotation, page: current, bytes, render_config });
         let dialog = HostedParamDialog::new(ctx, KEY, fields, move |fields| {
             // Resizable, so the preview, which fills the room under the fields, grows with it.
-            ParamDialog::new(KEY, tl!("Set Page Boxes"), params(count, current, media, page_unit)).values(Bind::bound(fields)).shaped(|dialog| {
+            ParamDialog::new(KEY, tl!("Set Page Boxes"), params(count, current, preview.clone())).values(Bind::bound(fields)).shaped(|dialog| {
                 dialog
                     .resizable(true)
                     .overlay(|overlay| overlay.size(DIALOG_SIZE).min_size(DIALOG_LEAST))
@@ -410,13 +953,14 @@ impl PdfCraftApp {
         if let Some((b, ..)) = BOXES.iter().find(|(_, id, _)| Some(*id) == f.text("box")) {
             d.which = *b;
         }
-        if let Some(u) = Unit::ALL.iter().find(|u| Some(unit_id(**u)) == f.text("unit")) {
-            d.unit = *u;
+        if let Some(u) = BoxUnit::from_id(f.text("unit")).and_then(BoxUnit::to_unit) {
+            d.unit = u;
         }
         d.margins = margins_of(f);
         if let Some(range) = PageRangeOptions::value(f, "range") {
             d.range = range;
         }
+        d.range.subset = subset_from_id(f.text("subset"));
         let pages = d.range.pages(count, current, &[]);
         let edit = d.edit(pages, &user_units);
         d.seeded = None;
@@ -546,5 +1090,68 @@ mod tests {
         d.seed_crop_rect(1, [0.0, 0.0, 432.0, 360.0], [18.0, 18.0, 414.0, 342.0], 2.0, Unit::Points);
         assert_eq!(d.margins, [36.0; 4]);
         assert_eq!(d.edit(vec![1], &[1.0, 2.0]), Edit::SetPageBox { pages: vec![1], which: PageBox::Crop, spec: BoxSpec::Margins([18.0; 4]) });
+    }
+
+    #[test]
+    fn visual_and_unrotated_margins_round_trip_for_every_rotation() {
+        let raw = [10.0, 20.0, 30.0, 40.0]; // left, bottom, right, top
+        for rot in [0u16, 90, 180, 270] {
+            let vis = visual_margins(raw, rot);
+            assert_eq!(unrotated_margins(vis, rot), raw, "rotation {rot}");
+        }
+        assert_eq!(visual_media_size([0.0, 0.0, 612.0, 792.0], 0), (612.0, 792.0));
+        assert_eq!(visual_media_size([0.0, 0.0, 612.0, 792.0], 90), (792.0, 612.0));
+        assert_eq!(visual_media_size([0.0, 0.0, 612.0, 792.0], 180), (612.0, 792.0));
+        assert_eq!(visual_media_size([0.0, 0.0, 612.0, 792.0], 270), (792.0, 612.0));
+    }
+
+    #[test]
+    fn detect_white_margins_finds_non_white_content_bounds() {
+        let (w, h) = (10u32, 10u32);
+        let mut rgba = vec![255u8; (w * h * 4) as usize];
+        for y in 2..8 {
+            for x in 1..9 {
+                let i = ((y * w + x) * 4) as usize;
+                rgba[i] = 0;
+                rgba[i + 1] = 0;
+                rgba[i + 2] = 0;
+                rgba[i + 3] = 255;
+            }
+        }
+        let [l, b, r, t] = detect_white_margins(&rgba, w, h, 248, 0.0);
+        assert!((l - 0.1).abs() < 1e-6, "left={l}");
+        assert!((r - 0.1).abs() < 1e-6, "right={r}");
+        assert!((t - 0.2).abs() < 1e-6, "top={t}");
+        assert!((b - 0.2).abs() < 1e-6, "bottom={b}");
+        let all_white = vec![255u8; (w * h * 4) as usize];
+        assert_eq!(detect_white_margins(&all_white, w, h, 248, 0.004), [0.0; 4]);
+    }
+
+    #[test]
+    fn box_unit_picas_and_subset_mapping() {
+        assert!((BoxUnit::Picas.per_point() - 1.0 / 12.0).abs() < 1e-12);
+        assert_eq!(BoxUnit::from_id(Some("p")), Some(BoxUnit::Picas));
+        assert_eq!(BoxUnit::Picas.to_unit(), None);
+        assert_eq!(subset_from_id(Some("even")), Subset::Even);
+        assert_eq!(subset_from_id(Some("odd")), Subset::Odd);
+        assert_eq!(subset_from_id(Some("all")), Subset::All);
+        let mut range = PageRange::default();
+        range.subset = Subset::Even;
+        assert_eq!(range.pages(6, 0, &[]), vec![1, 3, 5]);
+        range.subset = Subset::Odd;
+        assert_eq!(range.pages(6, 0, &[]), vec![0, 2, 4]);
+    }
+
+    #[test]
+    fn drag_margins_respects_clamping_and_constrain_proportions() {
+        // Drag left edge right by 20pt on a 200x100 page (ratio 2:1) without constrain.
+        let free = drag_margins([0.0; 4], DragEdge::Left, 20.0, 0.0, 200.0, 100.0, false);
+        assert_eq!(free, [20.0, 0.0, 0.0, 0.0]);
+        // With constrain, height shrinks symmetrically from 100 to 90 -> top=5, bottom=5.
+        let locked = drag_margins([0.0; 4], DragEdge::Left, 20.0, 0.0, 200.0, 100.0, true);
+        assert_eq!(locked, [20.0, 5.0, 0.0, 5.0]);
+        // Clamps so remaining width is at least 18pt.
+        let clamped = drag_margins([0.0; 4], DragEdge::Right, -500.0, 0.0, 200.0, 100.0, false);
+        assert_eq!(clamped[2], 182.0);
     }
 }
